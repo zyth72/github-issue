@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict"
-import { appendFileSync, readFileSync } from "node:fs"
+import { appendFileSync, existsSync, readFileSync } from "node:fs"
 
 const args = process.argv.slice(2)
 appendFileSync("calls.jsonl", JSON.stringify(args) + "\n")
@@ -22,8 +22,10 @@ if (args[0] === "issue") {
   assert.equal(args[2], "7")
   assert.equal(args[3], "--json")
   if (args[5]) assert.deepEqual(args.slice(5), ["--repo", "demo/project"])
-  if (args[4] === "url,body,comments") respond({ url: issue, body, comments })
-  else {
+  if (args[4] === "url,body,comments") {
+    if (existsSync("thread.json")) respond(JSON.parse(readFileSync("thread.json", "utf8")))
+    else respond({ url: issue, body, comments })
+  } else {
     assert.equal(args[4], "url,body")
     respond({ url: issue, body })
   }

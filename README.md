@@ -2,21 +2,45 @@
 
 Codex、Agy 和 OMP 通过本地 stdio 启动 `server.ts`。工具直接执行 `gh` 和 `rg`，沿用当前用户的 GitHub 登录。跨 Issue 检索、列表、创建和追加评论继续用 `gh`。
 
-## 找到片段再修改
+## 用 `github-issue-read` 一次搜索和读取
 
-每次提供一个正整数 `issue`。建议明确传 `repo`，省略时由 `gh` 根据 `GH_REPO` 或进程工作目录推断。下面使用示例仓库，编辑示例只预览。
+传入正整数 `issue`，建议明确指定 `repo`。省略 `repo` 时沿用 `gh` 的 `GH_REPO` 或工作目录。省略 `cmd` 时读取完整正文。
 
-**github-issue-rg** 搜索该 Issue 的正文和所有评论。默认使用单行正则，传 `fixed: true` 可按字面量搜索。默认返回前 30 条命中行。`body:12:` 表示正文第 12 行，`comment/456:3:` 表示评论 456 的第 3 行。上下文行使用减号分隔。较长的行会截取命中附近的文本。
-
-```json
-{"repo":"demo/project","issue":123,"pattern":"状态","ignoreCase":true,"context":2,"limit":10}
-```
-
-**github-issue-read** 按行读取一个目标的 Markdown。省略 `commentId` 读取正文，提供数字 ID 则只读该评论。`offset` 从 1 开始，默认读取 200 行。复制原文时去掉行号和分隔制表符。
+把同一 Issue 的操作写进一个 `cmd`，用换行或引号外的分号隔开。这个例子先在正文和所有评论中找「需求变更」，再读正文的两个区间和两条指定评论。
 
 ```json
-{"repo":"demo/project","issue":123,"commentId":456,"offset":1,"limit":8}
+{
+  "repo": "demo/project",
+  "issue": 123,
+  "cmd": "rg -n -C 5 '需求变更'\nsed -n '10,30p;80,120p' body\ncat comment/123 comment/456"
+}
 ```
+
+还不知道评论 ID 时，可以一次拿到包含关键词的评论全文。同一条评论命中多行也只返回一次。
+
+```json
+{"repo":"demo/project","issue":123,"cmd":"rg -l '待办|已确认' comment/* | xargs cat"}
+```
+
+| 需要的内容 | `cmd` |
+| --- | --- |
+| 正文和全部评论 | `cat body comment/*` |
+| 列出正文和每条评论的目标名（含空评论） | `rg --files` |
+| 指定评论的原文 | `cat comment/456` |
+| 多条评论各自的前 5 行和最后一行 | `sed -n '1,5p;$p' comment/123 comment/456` |
+| 正文中含字面量 `a+b` 的行，忽略大小写 | `rg -iF 'a+b' body` |
+| 包含「状态」的评论 ID | `rg -l '状态' comment/*` |
+| 包含「状态」的每条评论的前 10 行 | `rg -l '状态' comment/* \| xargs sed -n '1,10p'` |
+
+**目标和行号**　`body` 是正文，`comment/456` 中的数字取自评论链接 `#issuecomment-456`，`comment/*` 按讨论顺序展开。每个目标从第 1 行开始编号。`cat` 和 `sed` 输出原始 Markdown，保留空行和 HTML 标签。复制到补丁时去掉行号和分隔制表符。`rg` 的命中行形如 `body:12:`，上下文形如 `comment/456-3-`，不会跨评论取上下文。
+
+**只读命令范围**
+
+- `cat` 和 `sed -n` 都可指定多个目标。`sed` 支持 `5p`、`10,30p`、`20,$p` 和 `$p`。区间包含两端，重叠行按原文顺序只显示一次。
+- `rg` 默认在正文和全部评论中搜索单行正则。可指定目标，支持 `-n`、`-i`、`-F`、多个 `-e`、`-A`、`-B`、`-C`、`-m`（每个目标最多命中几行）和 `-l`（仅列目标名）。含空格、管道符或分号的搜索词建议用单引号包裹。以减号开头的搜索词可写成 `rg -F -- '- [ ]'`。
+- 允许的管道只有 `rg -l … | xargs cat` 和 `rg -l … | xargs sed -n '…'`。服务直接调用 `gh` 和 `rg`，在内存中处理选行和管道。不会执行 Shell、`sed` 脚本或 `xargs` 进程，也不接受本机文件路径作为目标。
+
+**读取次数和分页**　一次调用最多接受 64 条命令，`cmd` 最长 32,768 个 UTF-16 代码单元。单个明确目标只加载该目标。多目标查询调用一次 `gh` 获取讨论，所有命令共用这份数据，`gh` 内部可能分页请求 GitHub。输出约每 100,000 个 UTF-16 代码单元按完整行分页。出现续读提示时，保持原参数并传入提示中的 `page`。每次调用都会重新获取数据，讨论变化时分页位置也可能变化。
 
 ## 用 `github-issue-edit` 一次修改多处
 
@@ -59,7 +83,13 @@ Codex、Agy 和 OMP 通过本地 stdio 启动 `server.ts`。工具直接执行 `
 
 提交时，每个有变化的目标只向 GitHub 写入一次完整的 `body` 字段，核对回执后合并返回 diff。多个目标分别写入，无法保证同时成功。若中途失败，工具会列出已经确认的目标并停止。请先用 `github-issue-read` 核实，避免重复追加。并发修改同一目标仍可能相互覆盖。
 
-**从 1.x 升级**　重新连接 MCP 服务以刷新工具参数。2.0 已移除编辑参数 `oldText`、`newText`、`edits` 和 `commentId`。读取单条评论时仍使用 `commentId`。
+## 升级到 3.0
+
+重新连接 MCP 服务以刷新工具列表和参数。现在只提供 `github-issue-read` 和 `github-issue-edit`。
+
+- 旧的 `github-issue-rg` 已合并进 `github-issue-read`。把搜索改写为 `cmd` 中的 `rg` 命令。
+- 旧的读取参数 `commentId`、`offset`、`limit` 已移除。例如从评论 456 的第 10 行读 5 行，使用 `sed -n '10,14p' comment/456`。
+- 编辑接口与 2.0 一致。从 1.x 升级时请将 `oldText`、`newText` 或 `edits` 改写成 `patch`。
 
 补丁处理移植自 [OpenAI Codex 0.180.0 的 apply-patch](https://github.com/openai/codex/tree/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/apply-patch/src)，无需安装 Codex。相关 [许可](third_party/codex/LICENSE) 和 [修改说明](third_party/codex/NOTICE) 随代码提供。
 

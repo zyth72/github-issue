@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/server"
 import { serveStdio } from "@modelcontextprotocol/server/stdio"
 import { edit, editInput } from "./edit.ts"
 import pkg from "./package.json" with { type: "json" }
-import { read, readInput, rgInput, search } from "./read.ts"
+import { read, readInput } from "./read.ts"
 
 function result(text: string) {
   return { content: [{ type: "text" as const, text }] }
@@ -12,18 +12,13 @@ serveStdio(() => {
   const server = new McpServer(
     { name: "github-issue", version: pkg.version },
     {
-      instructions: "修改 GitHub Issue 正文或已有评论时，优先用 github-issue-edit 提交 Codex apply_patch 补丁。需要定位原文时，优先用 github-issue-rg 搜索单个 Issue 的正文和评论，用 github-issue-read 按行读取。补丁目标沿用 rg 返回的 body 和 comment/<ID>。跨 Issue 搜索、列举、改标题或标签、发新评论仍用 gh。",
+      instructions: "修改 GitHub Issue 正文或已有评论时，优先用 github-issue-edit 提交 Codex apply_patch 补丁。搜索或读取单个 Issue 时优先用 github-issue-read，把多段正文和多条评论合并到一次调用的 cmd 中。两个工具都使用 body 和 comment/<ID>。跨 Issue 搜索、列举、改标题或标签、发新评论仍用 gh。",
     },
   )
 
-  server.registerTool("github-issue-rg", {
-    description: "gh 增强工具：在单个 GitHub Issue 的正文和全部评论中搜索，优先于 gh issue view --comments。返回 body:行号 或 comment/<ID>:行号（匹配用 :，上下文用 -），供后续 github-issue-read/edit 使用。跨 Issue 搜索请用 gh search issues。",
-    inputSchema: rgInput,
-    annotations: { readOnlyHint: true },
-  }, async (args, ctx) => result(await search(args, ctx.mcpReq.signal)))
-
   server.registerTool("github-issue-read", {
-    description: "gh 增强工具：按行局部读取单个 GitHub Issue 正文或单条评论的原始 Markdown（行号从 1 开始），读取长 Issue 或编辑前取原文时优先于 gh issue view。评论 ID 可用 github-issue-rg 查找。",
+    description: "搜索或读取单个 GitHub Issue 的正文和评论时，优先使用本工具。一次用多行 cmd 组合查询，避免逐条调用。返回带目标名和局部行号的原始 Markdown，供 github-issue-edit 定位。\n" +
+      "cat body comment/* 读整个讨论，cat comment/123 comment/456 读指定评论，sed -n '1,10p;30,50p' body 读多段。rg --files 列目标名。rg -n -C 3 '关键词' 默认搜索正文和所有评论，可指定目标，支持 -i -F -e -A -B -C -m -l。rg -l '关键词' comment/* | xargs cat 直接读命中评论全文，也可接 xargs sed -n '1,10p'。仅限以上只读语法。",
     inputSchema: readInput,
     annotations: { readOnlyHint: true },
   }, async (args, ctx) => result(await read(args, ctx.mcpReq.signal)))

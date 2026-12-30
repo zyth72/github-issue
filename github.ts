@@ -7,12 +7,8 @@ export const issueFields = {
   repo: z.string().regex(repoName).optional().describe("owner/repo，省略时同 gh 默认规则（GH_REPO 或当前仓库）"),
   issue: z.int().positive().describe("单个 Issue 编号"),
 }
-export const targetFields = {
-  ...issueFields,
-  commentId: z.int().positive().optional().describe("数字评论 ID（github-issue-rg 的 comment/<ID> 或 #issuecomment-<ID>，非 GraphQL ID）；省略时操作正文"),
-}
 
-type Target = z.infer<z.ZodObject<typeof targetFields>>
+type Target = z.infer<z.ZodObject<typeof issueFields>> & { commentId?: number }
 type Document = { body: string; commentId?: number }
 type Thread = { url: string; documents: Document[] }
 
@@ -48,7 +44,8 @@ async function issueView(target: Target, fields: string, signal: AbortSignal) {
 
 export async function loadThread(target: Target, signal: AbortSignal): Promise<Thread> {
   const data = thread.parse(await issueView(target, "url,body,comments", signal))
-  const { repo } = parseUrl(data.url, target)
+  const { repo, id } = parseUrl(data.url, target)
+  if (id !== undefined) throw new Error("返回的 Issue 链接包含意外的评论 ID。")
   const comments = data.comments.map(({ url, body }) => {
     const { id } = parseUrl(url, { ...target, repo })
     if (!id) throw new Error("缺少评论 ID。")
