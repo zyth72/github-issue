@@ -1,54 +1,13 @@
 import { createPatch, OMIT_HEADERS } from "diff"
 import { z } from "zod"
-import { loadTarget, targetFields, writeTarget } from "./github.ts"
+import { issueFields, loadTarget, writeTarget } from "./github.ts"
+import { applyUpdate, parsePatch } from "./patch.ts"
 
-const pair = z.strictObject({
-  oldText: z.string().describe("要替换的唯一原文，不含行号"),
-  newText: z.string().describe("替换后的文本，空串表示删除"),
-})
-type Pair = z.infer<typeof pair>
 export const editInput = z.strictObject({
-  ...targetFields,
-  oldText: z.string().optional().describe("单处替换的唯一原文，不含行号；仅原内容为空时可传空串"),
-  newText: z.string().optional().describe("替换后的文本，空串表示删除"),
-  edits: z.array(pair).min(1).optional().describe("批量替换数组（与 oldText/newText 互斥），各项基于同一份原文匹配且不重叠"),
+  ...issueFields,
+  patch: z.string().min(1).describe("完整的 Codex apply_patch 文本。例如在正文的两段之间插入空行\n*** Begin Patch\n*** Update File: body\n@@\n 第一段\n+\n 第二段\n*** End Patch"),
   dryRun: z.boolean().optional().describe("仅预览 diff 不提交，默认 false"),
 })
-
-function replacements({ edits, oldText, newText }: z.infer<typeof editInput>): Pair[] {
-  if (edits && oldText === undefined && newText === undefined) return edits
-  if (!edits && oldText !== undefined && newText !== undefined) return [{ oldText, newText }]
-  throw new Error("传入一对 oldText、newText，或只传 edits 数组。")
-}
-
-export function replaceText(body: string, edits: Pair[]) {
-  const source = body.replaceAll("\r\n", "\n")
-  const crlf = Array.from(body.matchAll(/\r\n/g), (match, i) => match.index - i)
-  const rawIndex = (index: number) => index + crlf.filter(position => position < index).length
-  const ranges = edits.map(({ oldText, newText }, index) => {
-    const label = "第 " + (index + 1) + " 处"
-    const needle = oldText.replaceAll("\r\n", "\n")
-    if (!needle && (body || edits.length > 1)) throw new Error(label + "原文为空，仅允许填入空正文。")
-    const at = source.indexOf(needle)
-    if (at === -1) throw new Error(label + "未找到原文，请用 read 查看最新内容。")
-    if (needle && source.indexOf(needle, at + 1) !== -1) {
-      throw new Error(label + "原文匹配多次，请增加上下文。")
-    }
-    const start = rawIndex(at)
-    const end = rawIndex(at + needle.length)
-    const newline = body.slice(start, end).match(/\r?\n/)?.[0] ?? body.match(/\r?\n/)?.[0] ?? "\n"
-    return { start, end, replacement: newText.replace(/\r?\n/g, newline) }
-  }).sort((a, b) => a.start - b.start)
-
-  let cursor = 0
-  let result = ""
-  for (const { start, end, replacement } of ranges) {
-    if (start < cursor) throw new Error("替换范围重叠，请合并相交片段。")
-    result += body.slice(cursor, start) + replacement
-    cursor = end
-  }
-  return result + body.slice(cursor)
-}
 
 function diff(before: string, after: string) {
   const patch = createPatch("", before, after, undefined, undefined, {
@@ -58,21 +17,43 @@ function diff(before: string, after: string) {
   return patch.length > 8_000 ? patch.slice(0, 8_000) + "\n… diff 已截断" : patch.replace(/\r?\n$/, "")
 }
 
-export async function edit(input: z.infer<typeof editInput>, signal: AbortSignal) {
-  const edits = replacements(input)
-  const { url, path, body } = await loadTarget(input, signal)
-  const updated = replaceText(body, edits)
-  if (updated === body) return url + " · 内容无变化，未提交。"
-  if (input.dryRun) return url + " · 预览，未提交\n" + diff(body, updated)
+type Document = Awaited<ReturnType<typeof loadTarget>> & { updated: string }
 
-  try {
-    const saved = await writeTarget(path, updated, signal)
-    if (saved.html_url !== url || saved.body !== updated) {
-      throw new Error("GitHub 返回的链接或内容与预期不符。")
+export async function edit(input: z.infer<typeof editInput>, signal: AbortSignal) {
+  // Validate all targets before writing. Repeated Update File blocks see earlier changes.
+  const documents = new Map<string, Document>()
+  for (const update of parsePatch(input.patch)) {
+    let document = documents.get(update.name)
+    if (!document) {
+      const { repo, issue } = input
+      const target = await loadTarget({ repo, issue, commentId: update.commentId }, signal)
+      document = { ...target, updated: target.body }
+      documents.set(update.name, document)
     }
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    throw new Error(url + " · 无法确认写入结果，请先用 read 核实再决定是否重试。\n" + detail)
+    document.updated = applyUpdate(document.updated, update)
   }
-  return url + " · 已提交\n" + diff(body, updated)
+
+  const results: string[] = []
+  const committed: string[] = []
+  for (const [name, { url, path, body, updated }] of documents) {
+    if (updated === body) {
+      results.push(url + " · 内容无变化，未提交。")
+      continue
+    }
+    if (!input.dryRun) {
+      try {
+        const saved = await writeTarget(path, updated, signal)
+        if (saved.html_url !== url || saved.body !== updated) {
+          throw new Error("GitHub 返回的链接或内容与预期不符。")
+        }
+        committed.push(name)
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        const previous = committed.length ? "已提交 " + committed.join("、") + "。\n" : ""
+        throw new Error(previous + url + " · 无法确认写入结果，后续目标未写入。请先用 read 核实再决定是否重试。\n" + detail)
+      }
+    }
+    results.push(url + (input.dryRun ? " · 预览，未提交\n" : " · 已提交\n") + diff(body, updated))
+  }
+  return results.join("\n\n")
 }

@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { appendFileSync, readFileSync } from "node:fs"
 
 const args = process.argv.slice(2)
+appendFileSync("calls.jsonl", JSON.stringify(args) + "\n")
 const issue = "https://github.com/demo/project/issues/7"
 const comment = issue + "#issuecomment-5000000001"
 const body = "# 标题\r\n第一行\r\n状态：计划\r\n待办\r\n"
@@ -29,7 +30,8 @@ if (args[0] === "issue") {
 } else if (args.includes("PATCH")) {
   const patch = JSON.parse(readFileSync(0, "utf8"))
   appendFileSync("writes.jsonl", JSON.stringify({ args, patch }) + "\n")
-  const url = args[3].endsWith("/7") ? issue : comment
+  const id = args[3].split("/").at(-1)
+  const url = id === "7" ? issue : issue + "#issuecomment-" + id
   respond({ html_url: url, body: patch.body.includes("模拟回执异常") ? "意外内容" : patch.body })
 } else {
   assert.equal(args[0], "api")

@@ -26,7 +26,7 @@ function parseUrl(url: string, target: Target) {
   const match = /^\/([^/]+\/[^/]+)\/issues\/(\d+)$/.exec(pathname)
   if (!match || !repoName.test(match[1]) || Number(match[2]) !== target.issue ||
       (target.repo && target.repo.toLowerCase() !== match[1].toLowerCase())) {
-    throw new Error("返回内容不属于指定仓库和 Issue，请检查 repo、issue 和 commentId。")
+    throw new Error("返回内容不属于指定仓库和 Issue，请检查仓库名、Issue 编号和评论 ID。")
   }
   const id = hash ? Number(/^#issuecomment-(\d+)$/.exec(hash)?.[1]) : undefined
   if (id !== undefined && (!Number.isSafeInteger(id) || id < 1)) {

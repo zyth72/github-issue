@@ -1,0 +1,10 @@
+OpenAI Codex
+Copyright 2025 OpenAI
+
+patch.ts adapts the Update File parser and matching logic from
+https://github.com/openai/codex/tree/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/apply-patch/src
+(parser.rs, streaming_parser.rs, file_update.rs, seek_sequence.rs and text_file.rs).
+
+Changes include a TypeScript port, in-memory processing of Issue Markdown,
+restricted targets and localized diagnostics. The Apache License, Version 2.0
+in this directory covers the adapted code.

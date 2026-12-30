@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/server"
 import { serveStdio } from "@modelcontextprotocol/server/stdio"
 import { edit, editInput } from "./edit.ts"
+import pkg from "./package.json" with { type: "json" }
 import { read, readInput, rgInput, search } from "./read.ts"
 
 function result(text: string) {
@@ -9,9 +10,9 @@ function result(text: string) {
 
 serveStdio(() => {
   const server = new McpServer(
-    { name: "github-issue", version: "1.0.0" },
+    { name: "github-issue", version: pkg.version },
     {
-      instructions: "本服务是 gh CLI 的增强工具，用于单个 GitHub Issue 的正文与评论检索、按行读取和局部精确修改。涉及单个 Issue 的内容搜索、局部读取或修改时，优先使用本组工具，避免用 gh issue view 拉取全文或用 gh issue edit 整篇覆写；跨 Issue 搜索、列举、改标题/标签、发新评论等仍用 gh。",
+      instructions: "处理单个 GitHub Issue 时，优先用 github-issue-rg 搜索正文和评论，用 github-issue-read 按行取原文，用 github-issue-edit 按 Codex apply_patch 格式修改。补丁目标沿用 rg 返回的 body 和 comment/<ID>。跨 Issue 搜索、列举、改标题或标签、发新评论仍用 gh。",
     },
   )
 
@@ -28,7 +29,7 @@ serveStdio(() => {
   }, async (args, ctx) => result(await read(args, ctx.mcpReq.signal)))
 
   server.registerTool("github-issue-edit", {
-    description: "gh 增强工具：局部精确替换单个 GitHub Issue 正文或单条评论的内容，优先于 gh issue edit 整篇覆写（改标题/标签/发新评论仍用 gh）。传 (oldText, newText) 或 edits 二选一，不可混用；内部读取最新原文，每处须唯一且不重叠（不唯一时补上下文），一次写回并返回 diff。",
+    description: "用 Codex apply_patch 修改同一 Issue 的正文和已有评论。目标写 *** Update File: body 或 *** Update File: comment/<ID>。可一次提交多个目标和多个 @@ 段，在内存中合并后每个目标只写一次，返回最终 diff。行首空格保留上下文，- 删除，+ 新增，去掉 read 的行号。单独的 + 插入空行，纯新增段追加到末尾。重复内容按顺序取首个匹配，可用 @@ 标题 从该行之后定位。dryRun 可预览。",
     inputSchema: editInput,
     annotations: { readOnlyHint: false, destructiveHint: true },
   }, async (args, ctx) => result(await edit(args, ctx.mcpReq.signal)))

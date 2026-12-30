@@ -19,7 +19,7 @@ export const rgInput = z.strictObject({
 
 function splitLines(body: string) {
   if (!body) return []
-  const lines = body.split(/\r?\n/)
+  const lines = body.split(/\r\n?|\n/)
   if (lines.at(-1) === "") lines.pop()
   return lines
 }
