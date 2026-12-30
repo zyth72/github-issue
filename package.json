@@ -1,6 +1,6 @@
 {
   "name": "local-github-issue-mcp",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "private": true,
   "type": "module",
   "engines": {

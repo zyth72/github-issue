@@ -7,7 +7,7 @@ fs.mkdirSync("/comment", { recursive: true })
 
 // Expose only read operations. In particular, do not pass the implementation's
 // synchronous write helpers that Bash uses to populate a default /bin and /proc.
-const readOnlyError = "只读 Issue 不允许写入，请用 github-issue-edit 提交补丁。"
+const readOnlyError = "只读 Issue 不允许写入，请用 github-issue-edit 提交修改。"
 let writeAttempted = false
 async function deny(): Promise<never> {
   writeAttempted = true

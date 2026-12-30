@@ -61,11 +61,19 @@ test("stdio 只提供 read 和 edit，声明只读 Shell 和优先编辑", async
   assert.match(client.getInstructions()!, /优先用 github-issue-read/)
   assert.doesNotMatch(client.getInstructions()!, /github-issue-rg/)
   const edit = tools.find(tool => tool.name === "github-issue-edit")!
-  assert.deepEqual(Object.keys(edit.inputSchema.properties!).sort(), ["dryRun", "issue", "patch", "repo"])
-  assert.deepEqual(edit.inputSchema.required?.sort(), ["issue", "patch"])
+  assert.deepEqual(Object.keys(edit.inputSchema.properties!).sort(), ["dryRun", "edits", "issue", "repo"])
+  assert.deepEqual(edit.inputSchema.required?.sort(), ["edits", "issue"])
+  const edits = edit.inputSchema.properties!.edits as {
+    items: { required: string[]; additionalProperties: boolean; properties: Record<string, { minLength?: number }> }
+  }
+  assert.deepEqual(edits.items.required.sort(), ["newText", "oldText", "path"])
+  assert.equal(edits.items.additionalProperties, false)
+  assert.equal(edits.items.properties.oldText.minLength, 1)
+  assert.equal(edits.items.properties.newText.minLength ?? 0, 0)
   assert.match(client.getInstructions()!, /优先用 github-issue-edit/)
   assert.match(edit.description!, /^修改 GitHub Issue 正文或已有评论时，优先使用本工具。/)
-  assert.match(edit.description!, /apply_patch/)
+  assert.match(edit.description!, /oldText.*非空.*唯一匹配.*追加.*文末原文.*删除/)
+  assert.doesNotMatch(edit.description!, /apply_patch/)
   assert.equal(client.getServerVersion()?.version, pkg.version)
 })
 
@@ -159,23 +167,23 @@ test("分页保留原始换行，超长单行不会拆开代理对或丢失字�
   assert.deepEqual(fetches(calls()), ["全文", "版本", "版本", "版本", "全文", "版本"])
 })
 
-function patch(...lines: string[]) {
-  return ["*** Begin Patch", ...lines, "*** End Patch"].join("\n")
+function change(path: string, oldText: string, newText: string) {
+  return { path, oldText, newText }
 }
 
-const body = "*** Update File: body"
-const comment = "*** Update File: comment/5000000001"
-const other = "*** Update File: comment/5000000002"
+const body = "body"
+const comment = "comment/5000000001"
+const other = "comment/5000000002"
 
-test("同一目标的多段修改和重复 Update File 在内存中依次完成，只读写一次并返回最终 diff", async t => {
+test("同一目标的多个替换、插入和删除只读写一次并返回最终 diff", async t => {
   const { call, calls, writes } = await connect(t)
-  const response = await call("edit", { patch: patch(
-    body, "@@", "-# 标题", "+# 标题二", "@@", " 第一行", "+", "-状态：计划", "+状态：进行中",
-    body, "@@ # 标题二", "-状态：进行中", "+状态：完成", "-待办",
-  ) })
+  const response = await call("edit", { edits: [
+    change(body, "待办\n", ""), change(body, "# 标题", "# 标题二"),
+    change(body, "第一行", "第一行\n"), change(body, "状态：计划", "状态：完成"),
+  ] })
   assert.match(response, /\+# 标题二/)
   assert.match(response, /\+状态：完成/)
-  assert.doesNotMatch(response, /进行中/)
+  assert.match(response, /-待办/)
   assert.deepEqual(calls(), [
     ["issue", "view", "7", "--json", "url,body", "--repo", "demo/project"],
     ["api", "--method", "PATCH", "repos/demo/project/issues/7", "--input", "-"],
@@ -188,18 +196,19 @@ test("同一目标的多段修改和重复 Update File 在内存中依次完成�
 test("正文和既有评论一起校验，各写入一次，合并返回结果", async t => {
   const { call, calls, writes } = await connect(t)
   const text = "新内容 $&\n'quoted' $(hello)"
-  const response = await call("edit", { patch: patch(
-    body, "@@", "-待办", "+完成",
-    comment, "@@", "-修复 a+b", "+新内容 $&", "+'quoted' $(hello)",
-    other, "@@", "-另一条", "+其他",
-  ) })
+  const response = await call("edit", { edits: [
+    change(body, "待办", "完成"),
+    change(comment, "修复 a+b", text),
+    change(other, "另一条", "其他"),
+    change(comment, "结束\n", "结束\n补充说明"),
+  ] })
   assert.deepEqual(calls().map(args => args[1]), ["view", "repos/demo/project/issues/comments/5000000001",
     "repos/demo/project/issues/comments/5000000002", "--method", "--method", "--method"])
   assert.deepEqual(writes(), [
     { args: ["api", "--method", "PATCH", "repos/demo/project/issues/7", "--input", "-"],
       patch: { body: "# 标题\r\n第一行\r\n状态：计划\r\n完成\r\n" } },
     { args: ["api", "--method", "PATCH", "repos/demo/project/issues/comments/5000000001", "--input", "-"],
-      patch: { body: "待办\n" + text + "\n结束\n" } },
+      patch: { body: "待办\n" + text + "\n结束\n补充说明" } },
     { args: ["api", "--method", "PATCH", "repos/demo/project/issues/comments/5000000002", "--input", "-"],
       patch: { body: "其他\n结尾\n" } },
   ])
@@ -208,44 +217,74 @@ test("正文和既有评论一起校验，各写入一次，合并返回结果",
   assert.match(response, /#issuecomment-5000000002/)
 })
 
-test("旧参数、无效目标和语法错误在任何 GitHub 请求前拒绝", async t => {
+test("旧补丁、无效目标和不完整的 edits 在任何 GitHub 请求前拒绝", async t => {
   const { call, calls } = await connect(t)
-  const valid = { patch: patch(body, "@@", "-待办", "+完成") }
-  const legacy = { oldText: "待办", newText: "完成" }
+  const item = change(body, "待办", "完成")
+  const valid = { edits: [item] }
+  const legacy = { patch: "*** Begin Patch\n*** Update File: body\n+添加\n*** End Patch" }
   for (const input of [
-    legacy, { edits: [legacy] }, { ...valid, ...legacy }, { ...valid, edits: [legacy] },
+    legacy, { ...valid, ...legacy }, item, { edits: [] }, { edits: [{ oldText: "待办", newText: "完成" }] },
     { ...valid, commentId: 5000000001 }, { ...valid, repo: "../repo" }, { ...valid, issue: -1 },
-    { patch: patch(body, "@@", "+添加", "*** Update File: ../other", "+无效") },
-    { patch: patch(body, "+添加", "*** Delete File: comment/5000000001") },
-    { patch: patch(body, "+添加", comment, "@@") },
+    { edits: [item, change("../other", "待办", "无效")] }, { edits: [change("comment/9007199254740992", "待办", "x")] },
+    { edits: [{ ...item, line: 1 }] }, { edits: [{ path: body, newText: "缺少原文" }] },
+    { edits: [{ path: body, oldText: "缺少替换内容" }] }, { ...valid, dryRun: "true" },
   ]) await call("edit", input, true)
   assert.deepEqual(calls(), [])
 })
 
-test("跨 Issue 评论、后续目标或同一目标后段不匹配均不写入", async t => {
-  const { call, writes } = await connect(t)
-  const first = [body, "@@", "-待办", "+完成"]
-  assert.match(await call("edit", { patch: patch(...first, "*** Update File: comment/999", "-待办") }, true), /不属于/)
-  assert.match(await call("edit", { patch: patch(...first, comment, "@@", "-不存在") }, true), /comment\/5000000001.*未匹配/)
-  assert.match(await call("edit", { patch: patch(...first, "@@", "-不存在") }, true), /body 第 2 段/)
+test("空 oldText 在访问 GitHub 前拒绝，空正文也不能通过 Edit 初始化", async t => {
+  const { call, calls, thread, writes } = await connect(t)
+  const valid = change(comment, "待办", "完成")
+  for (const dryRun of [true, false]) {
+    const error = await call("edit", { edits: [valid, change(body, "", "追加")], dryRun }, true)
+    assert.match(error, /oldText 不能为空/)
+  }
+  assert.deepEqual(calls(), [])
+  thread({ url, body: null, comments: [commentDoc(5000000001, "待办")] })
+  const error = await call("edit", { edits: [valid, change(body, "标题", "# 标题")] }, true)
+  assert.match(error, /body.*目标为空/)
   assert.deepEqual(writes(), [])
 })
 
-test("预览保留尾空格，跳过无变化目标和多块相互抵消的编辑", async t => {
+test("跨 Issue 评论、原文缺失、依赖前序结果或范围重叠均不写入", async t => {
   const { call, writes } = await connect(t)
-  const preview = await call("edit", { patch: patch(body, "@@", "+", "+进展", comment, "-待办", "+待办  "), dryRun: true })
+  const first = change(body, "待办", "完成")
+  const fail = (path: string, oldText: string) => call("edit", { edits: [first, change(path, oldText, "")] }, true)
+  assert.match(await fail("comment/999", "待办"), /不属于/)
+  assert.match(await fail(comment, "不存在"), /comment\/5000000001.*未找到原文/)
+  assert.match(await fail(body, "完成"), /body.*edits\[1\].*未找到原文/)
+  assert.match(await fail(body, "办"), /重叠/)
+  assert.deepEqual(writes(), [])
+})
+
+test("重复内容给出原请求下标、候选行和上下文，整批不写入，补充标题后重试成功", async t => {
+  const { call, thread, writes } = await connect(t)
+  thread({ url, body: "标题", comments: [commentDoc(5000000001, "## 前端\n待办\n## 后端\n待办")] })
+  const edits = [change(comment, "前端", "界面"), change(body, "标题", "# 标题"), change(comment, "待办", "完成")]
+  const error = await call("edit", { edits }, true)
+  assert.match(error, /comment\/5000000001.*edits\[2\].*匹配到 2 处/)
+  assert.match(error, /第 2 行.*前端.*\n第 4 行.*后端/)
+  assert.deepEqual(writes(), [])
+  edits[2] = change(comment, "## 后端\n待办", "## 后端\n完成")
+  await call("edit", { edits })
+  assert.deepEqual(writes().map(write => write.patch.body), ["## 界面\n待办\n## 后端\n完成", "# 标题"])
+})
+
+test("预览保留尾空格，跳过无变化目标和相互抵消的编辑", async t => {
+  const { call, writes } = await connect(t)
+  const preview = await call("edit", { edits: [change(body, "待办", "待办\n进展"), change(comment, "待办", "待办  ")], dryRun: true })
   assert.equal(preview.match(/预览，未提交/g)?.length, 2)
   assert.match(preview, /\+待办  \n/)
-  assert.match(await call("edit", { patch: patch(body, "-待办", "+完成", body, "-完成", "+待办") }), /内容无变化/)
-  assert.match(await call("edit", { patch: patch(comment, " 待办") }), /内容无变化/)
+  assert.match(await call("edit", { edits: [change(body, "待", ""), change(body, "办", "待办")] }), /内容无变化/)
+  assert.match(await call("edit", { edits: [change(comment, "待办", "待办")] }), /内容无变化/)
   assert.deepEqual(writes(), [])
 })
 
 test("写入回执错误时说明已提交的目标，停止后续写入且不自动重试", async t => {
   const { call, writes } = await connect(t)
-  const output = await call("edit", { patch: patch(
-    body, "+追加正文", comment, "+模拟回执异常", other, "+不应写入",
-  ) }, true)
+  const output = await call("edit", { edits: [
+    change(body, "待办", "待办\n追加正文"), change(comment, "结束", "模拟回执异常"), change(other, "结尾", "不应写入"),
+  ] }, true)
   assert.match(output, /已提交 body/)
   assert.match(output, /#issuecomment-5000000001.*无法确认写入结果.*后续目标未写入/)
   assert.equal(writes().length, 2)
@@ -333,12 +372,12 @@ test("Edit 使用最新原文，预览不清缓存，写入与回执异常都清
   const data = { url, comments: [commentDoc(5000000001, "评论\n")] }
   thread({ ...data, body: "第一次\n" })
   await read()
-  await call("edit", { patch: patch(body, "+预览"), dryRun: true })
+  await call("edit", { edits: [change(body, "第一次", "预览")], dryRun: true })
   assert.doesNotMatch(await read(), /预览/)
   thread({ ...data, body: "远端新内容\n" })
-  await call("edit", { patch: patch(body, "-远端新内容", "+已改") })
+  await call("edit", { edits: [change(body, "远端新内容", "已改")] })
   assert.equal(await read(), url + "\n已改\n评论\n")
-  await call("edit", { patch: patch(comment, "+模拟回执异常") }, true)
+  await call("edit", { edits: [change(comment, "评论", "评论\n模拟回执异常")] }, true)
   assert.equal(await read(), url + "\n已改\n评论\n模拟回执异常\n")
   assert.deepEqual(fetches(calls()), ["全文", "版本", "全文", "全文"])
   assert.equal(writes().length, 2)
