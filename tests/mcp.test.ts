@@ -49,6 +49,8 @@ test("stdio 列出三个工具，正文和单条评论独立按行读取", async
   const edit = tools.find(tool => tool.name === "github-issue-edit")!
   assert.deepEqual(Object.keys(edit.inputSchema.properties!).sort(), ["dryRun", "issue", "patch", "repo"])
   assert.deepEqual(edit.inputSchema.required?.sort(), ["issue", "patch"])
+  assert.match(client.getInstructions()!, /优先用 github-issue-edit/)
+  assert.match(edit.description!, /^修改 GitHub Issue 正文或已有评论时，优先使用本工具。/)
   assert.match(edit.description!, /apply_patch/)
   assert.equal(client.getServerVersion()?.version, "2.0.0")
   const body = await call("read", { offset: 2, limit: 1 })
