@@ -95,8 +95,9 @@ async function fetchThread(target: Issue, full: boolean, signal: AbortSignal) {
 type Snapshot = Awaited<ReturnType<typeof fetchThread>>
 type Pending = { controller: AbortController; result: Promise<Snapshot>; readers: number }
 const pending = new Map<string, Pending>()
-const cache = new Map<string, Snapshot & { bytes: number }>()
+const cache = new Map<string, { snapshot: Snapshot; bytes: number; timer: NodeJS.Timeout }>()
 const maxBytes = 32 * 1024 * 1024
+const idleTimeoutMs = 10 * 60_000
 let bytes = 0
 
 function keyOf({ repo, issue }: Issue) {
@@ -104,8 +105,21 @@ function keyOf({ repo, issue }: Issue) {
 }
 
 function remove(key: string) {
-  bytes -= cache.get(key)?.bytes ?? 0
+  const entry = cache.get(key)
+  if (!entry) return
+  clearTimeout(entry.timer)
+  bytes -= entry.bytes
   cache.delete(key)
+}
+
+// Reinsert on a verified hit to renew both the idle deadline and LRU order.
+function remember(key: string, snapshot: Snapshot, size: number) {
+  remove(key)
+  if (size > maxBytes) return
+  while (cache.size >= 32 || bytes + size > maxBytes) remove(cache.keys().next().value!)
+  const timer = setTimeout(() => remove(key), idleTimeoutMs).unref()
+  cache.set(key, { snapshot, bytes: size, timer })
+  bytes += size
 }
 
 // Called even when a PATCH acknowledgement is lost. A concurrent pre-edit read
@@ -122,22 +136,16 @@ async function checkThread(target: Issue, signal: AbortSignal, refresh: boolean)
   const cached = cache.get(key)
   if (cached && !refresh) {
     const metadata = await fetchThread(target, false, signal)
-    if (metadata.version === cached.version && cache.get(key) === cached) {
-      cache.delete(key)
-      cache.set(key, cached)
-      return cached
+    if (metadata.version === cached.snapshot.version && cache.get(key) === cached) {
+      remember(key, cached.snapshot, cached.bytes)
+      return cached.snapshot
     }
   }
   const current = await fetchThread(target, true, signal)
   if (pending.get(key)?.controller.signal === signal) {
-    remove(key)
     const size = Buffer.byteLength(current.version) +
       Object.values(current.files).reduce((sum, body) => sum + Buffer.byteLength(body), 0)
-    if (size <= maxBytes) {
-      while (cache.size >= 32 || bytes + size > maxBytes) remove(cache.keys().next().value!)
-      cache.set(key, { ...current, bytes: size })
-      bytes += size
-    }
+    remember(key, current, size)
   }
   return current
 }
