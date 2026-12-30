@@ -1,5 +1,4 @@
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
 import { copyFileSync, chmodSync, mkdtempSync, rmSync, symlinkSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -12,7 +11,6 @@ async function connect(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "github-issue-mcp-"))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   symlinkSync(process.execPath, join(dir, "node"))
-  symlinkSync(execFileSync("which", ["rg"], { encoding: "utf8" }).trim(), join(dir, "rg"))
   copyFileSync(join(import.meta.dirname, "fake-gh.ts"), join(dir, "gh.ts"))
   chmodSync(join(dir, "gh.ts"), 0o700)
   symlinkSync("gh.ts", join(dir, "gh"))
@@ -25,7 +23,7 @@ async function connect(t: TestContext) {
   await client.connect(new StdioClientTransport({
     command: process.execPath,
     args: [join(import.meta.dirname, "../server.ts")],
-    env: { PATH: dir, HOME: dir, GH_CONFIG_DIR: dir },
+    env: { PATH: dir, HOME: dir, GH_CONFIG_DIR: dir, ISSUE_TEST_HOST_ONLY: "not-in-shell" },
     cwd: dir,
   }))
   async function call(tool: string, args: Record<string, unknown>, expectError = false) {
@@ -45,17 +43,20 @@ async function connect(t: TestContext) {
 }
 
 const url = "https://github.com/demo/project/issues/7"
-const viewThread = ["issue", "view", "7", "--json", "url,body,comments", "--repo", "demo/project"]
+const t2 = "2026-02-02T00:00:00Z"
+const commentDoc = (id: number, body: string | null) => ({ url: url + "#issuecomment-" + id, body })
+const fetches = (calls: string[][]) => calls.filter(args => args[1] === "graphql").map(args =>
+  /\bbody\b/.test(args.find(arg => arg.startsWith("query="))!) ? "全文" : "版本")
 
-test("stdio 只提供 read 和 edit，声明批量读取和优先编辑", async t => {
+test("stdio 只提供 read 和 edit，声明只读 Shell 和优先编辑", async t => {
   const { client } = await connect(t)
   const { tools } = await client.listTools()
   assert.deepEqual(tools.map(tool => tool.name).sort(), ["github-issue-edit", "github-issue-read"])
   const read = tools.find(tool => tool.name === "github-issue-read")!
-  assert.deepEqual(Object.keys(read.inputSchema.properties!).sort(), ["cmd", "issue", "page", "repo"])
+  assert.deepEqual(Object.keys(read.inputSchema.properties!).sort(), ["cmd", "issue", "page", "refresh", "repo"])
   assert.deepEqual(read.inputSchema.required, ["issue"])
   assert.equal(read.annotations?.readOnlyHint, true)
-  assert.match(read.description!, /cat body comment\/\*/)
+  assert.match(read.description!, /只读虚拟 Shell/)
   assert.match(read.description!, /rg -l .*xargs cat/)
   assert.match(client.getInstructions()!, /优先用 github-issue-read/)
   assert.doesNotMatch(client.getInstructions()!, /github-issue-rg/)
@@ -68,158 +69,94 @@ test("stdio 只提供 read 和 edit，声明批量读取和优先编辑", async 
   assert.equal(client.getServerVersion()?.version, pkg.version)
 })
 
-test("省略 cmd 读取整个正文，单目标批量查询只加载一次该目标", async t => {
+test("默认正文带行号，cat 取原文。多次读取复用正文和评论，只复查版本", async t => {
   const { call, calls, writes } = await connect(t)
-  assert.equal(await call("read", {}), url + "\nbody · 共 4 行\n1\t# 标题\n2\t第一行\n3\t状态：计划\n4\t待办")
-  const partial = await call("read", { cmd: "sed -n '2p' body" })
-  assert.match(partial, /2\t第一行$/)
-  assert.doesNotMatch(partial, /标题|状态|修复/)
-  const comment = await call("read", { cmd: "cat comment/5000000001; rg -Fi A+B comment/5000000001" })
-  assert.match(comment, /#issuecomment-5000000001\n/)
-  assert.match(comment, /1\t待办\n2\t修复 a\+b\n3\t结束\n/)
-  assert.match(comment, /comment\/5000000001:2: 修复 a\+b$/)
-  const viewBody = ["issue", "view", "7", "--json", "url,body", "--repo", "demo/project"]
-  assert.deepEqual(calls(), [viewBody, viewBody, ["api", "repos/demo/project/issues/comments/5000000001"]])
+  assert.match(await call("read", {}), /1\t# 标题\r\n +2\t第一行\r\n +3\t状态：计划\r\n +4\t待办\r\n$/)
+  assert.equal(await call("read", { cmd: "cat body" }), url + "\n# 标题\r\n第一行\r\n状态：计划\r\n待办\r\n")
+  assert.equal(await call("read", { cmd: "cat comment/5000000001" }), url + "\n待办\n修复 a+b\n结束\n")
+  assert.deepEqual(fetches(calls()), ["全文", "版本", "版本"])
+  assert.deepEqual(calls()[0].slice(4, 10), ["-f", "owner=demo", "-f", "repo=project", "-F", "number=7"])
   assert.deepEqual(writes(), [])
 })
 
-test("一次加载完成搜索、正文多段和多条评论读取，按指定顺序合并", async t => {
+test("一次调用组合 rg、sed、awk、多级管道、循环和变量，各目标独立编号", async t => {
   const { call, calls, writes } = await connect(t)
-  const cmd = "rg -n -C 1 '^待.$'\r\nsed -n '1p;3,4p' body\ncat comment/5000000002 comment/5000000001"
+  const cmd = [
+    "rg -n -C1 '待办'",
+    "sed -n '1p;3,4p' body",
+    "rg -l '另一条|待办' comment/ | sort | xargs cat | head -4",
+    "for f in $COMMENTS; do echo \"==$f\"; awk 'FNR == 2 {print FILENAME, FNR, $0}' \"$f\"; done",
+  ].join("\n")
   const result = await call("read", { cmd })
-  assert.match(result, /body-3- 状态：计划\nbody:4: 待办\ncomment\/5000000001:1: 待办\ncomment\/5000000001-2- 修复/)
-  assert.match(result, /1\t# 标题\n3\t状态：计划\n4\t待办\n\$ cat/)
-  assert.match(result, /1\t另一条\n2\t结尾\ncomment\/5000000001 · 共 3 行\n1\t待办\n2\t修复 a\+b\n3\t结束$/)
+  assert.match(result, /body-3-状态：计划\r\nbody:4:待办\r\n/)
+  assert.match(result, /comment\/5000000001:1:待办\ncomment\/5000000001-2-修复/)
+  assert.match(result, /# 标题\r\n状态：计划\r\n待办\r\n待办\n修复 a\+b\n结束\n另一条\n/)
+  assert.match(result, /==comment\/5000000001\ncomment\/5000000001 2 修复 a\+b\n==comment\/5000000002\ncomment\/5000000002 2 结尾/)
   assert.doesNotMatch(result, /第一行|特殊/)
-  assert.deepEqual(calls(), [viewThread])
+  assert.deepEqual(fetches(calls()), ["全文"])
   assert.deepEqual(writes(), [])
 })
 
-test("rg 正则、字面量、局部上下文、每目标命中数和无匹配", async t => {
+test("rg 正则、字面量、上下文、空结果和出错，中文字符不损坏", async t => {
   const { call } = await connect(t)
   const rg = (args: string) => call("read", { cmd: "rg " + args })
-  assert.match(await rg("-iF 'A+B'"), /5000000001:2:/)
+  assert.match(await rg("-niF 'A+B'"), /5000000001:2:修复 a\+b/)
   assert.match(await rg("a+b"), /无匹配/)
-  const ending = await rg("-C1 结束")
-  assert.match(ending, /修复 a\+b\ncomment\/5000000001:3: 结束$/)
+  assert.equal(await call("read", { cmd: "head -1 body\nrg 无此内容" }), url + "\n# 标题\r\n")
+  const ending = await rg("-n -C1 结束")
+  assert.match(ending, /修复 a\+b\ncomment\/5000000001:3:结束/)
   assert.doesNotMatch(ending, /待办|另一条/)
-  const limited = await rg("-m 1 . body comment/5000000001")
-  assert.equal(limited, url + "\nbody:1: # 标题\ncomment/5000000001:1: 待办")
-  const overlap = await rg("-B1 -A2 -e 待办 -e 结束 comment/5000000001")
-  assert.equal(overlap.split("\n").length, 4)
-  assert.match(overlap, /:1: 待办\ncomment\/5000000001-2- 修复 a\+b\ncomment\/5000000001:3: 结束/)
-  const unicode = await rg("特殊")
-  assert.match(unicode, /5000000003:1: 特殊/)
-  assert.doesNotMatch(unicode, /body:2:/)
-  assert.match(await call("read", { cmd: "rg '['" }, true), /rg/)
+  assert.match(await rg("-n 特殊"), /5000000003:1:特殊/)
+  assert.match(await call("read", { cmd: "rg '['" }, true), /invalid regex/)
+  assert.match(await call("read", { cmd: "cat comment/99" }, true), /comment\/99/)
 })
 
-test("rg -l 可直接读命中的整条评论或每条评论的选定范围", async t => {
-  const { call, calls, writes } = await connect(t)
-  const search = "rg -l '待办|结束|另一条' comment/*"
-  assert.equal(await call("read", { cmd: search }), url + "\ncomment/5000000001\ncomment/5000000002")
-  const matched = await call("read", { cmd: search + " | xargs cat" })
-  assert.match(matched, /1\t待办\n2\t修复 a\+b\n3\t结束\ncomment\/5000000002 · 共 2 行\n1\t另一条\n2\t结尾$/)
-  assert.doesNotMatch(matched, /body|特殊/)
-  const ends = await call("read", { cmd: search + " | xargs sed -n '1p;$p'" })
-  assert.match(ends, /1\t待办\n3\t结束/)
-  assert.match(ends, /1\t另一条\n2\t结尾$/)
-  assert.doesNotMatch(ends, /修复/)
-  assert.equal(await call("read", { cmd: "rg -l 未知 | xargs cat" }), url + "\n无匹配")
-  assert.deepEqual(calls(), Array(4).fill(viewThread))
-  assert.deepEqual(writes(), [])
-})
-
-test("120 条评论一次读完，rg --files 包含空目标，跨过前 100 条仍能定位", async t => {
+test("120 条评论按 GitHub 顺序读取，跨第 100 条还能检索、读取指定评论", async t => {
   const { call, calls, thread, writes } = await connect(t)
-  const comments = Array.from({ length: 120 }, (_, i) => ({
-    url: url + "#issuecomment-" + (i + 1),
-    body: i === 0 ? "" : i === 119 ? "末条\n- [ ] 复核" : "内容 " + (i + 1) + "\n下一行",
-  }))
+  const comments = Array.from({ length: 120 }, (_, i) =>
+    commentDoc(i + 1, i === 0 ? "" : i === 119 ? "末条\n- [ ] 复核" : "内容 " + (i + 1) + "\n下一行"))
   thread({ url, body: "正文\n".repeat(300), comments })
   const files = await call("read", { cmd: "rg --files" })
-  assert.deepEqual(files.split("\n"), [url, "body", ...comments.map((_, i) => "comment/" + (i + 1))])
-  const full = await call("read", { cmd: "cat body comment/*" })
-  assert.match(full, /300\t正文\ncomment\/1 · 共 0 行\n（空）/)
-  assert.equal(full.match(/^comment\/\d+ · /gm)?.length, 120)
-  assert.match(full, /comment\/120 · 共 2 行\n1\t末条\n2\t- \[ \] 复核$/)
+  assert.deepEqual(files.trim().split("\n").slice(1).sort(), ["body", ...comments.map((_, i) => "comment/" + (i + 1))].sort())
+  const full = await call("read", { cmd: "awk '{print FILENAME, FNR, $0}' body $COMMENTS" })
+  assert.match(full, /body 300 正文\ncomment\/2 1 内容 2\n/)
+  assert.match(full, /comment\/9 2 下一行\ncomment\/10 1 内容 10/)
+  assert.match(full, /comment\/120 1 末条\ncomment\/120 2 - \[ \] 复核\n$/)
   const result = await call("read", { cmd: "rg -lF -- '- [ ]' comment/* | xargs cat" })
-  assert.equal(result, url + "\ncomment/120 · 共 2 行\n1\t末条\n2\t- [ ] 复核")
-  assert.deepEqual(calls(), Array(3).fill(viewThread))
+  assert.equal(result, url + "\n末条\n- [ ] 复核")
+  assert.deepEqual(fetches(calls()), ["全文", "版本", "版本"])
   assert.deepEqual(writes(), [])
 })
 
-test("通配符按讨论顺序展开，保留空目标、空行、特殊字符和末行", async t => {
-  const { call, calls, thread } = await connect(t)
-  const c = (id: number, body: string | null) => ({ url: url + "#issuecomment-" + id, body })
-  thread({ url, body: null, comments: [
-    c(12, "首行\r\n\r\n第二段  \r第三段"), c(24, ""), c(35, "<details>\n\n🙂 ; | $(cmd)\n"),
-  ] })
-  const all = await call("read", { cmd: "cat body comment/* comment/24" })
-  assert.equal(all, [
-    url, "body · 共 0 行", "（空）", "comment/12 · 共 4 行", "1\t首行", "2\t", "3\t第二段  ", "4\t第三段",
-    "comment/24 · 共 0 行", "（空）", "comment/35 · 共 3 行", "1\t<details>", "2\t", "3\t🙂 ; | $(cmd)",
-  ].join("\n"))
-  const ranges = await call("read", { cmd: "sed -n '3,$p;2,3p;30p' comment/*" })
-  assert.match(ranges, /2\t\n3\t第二段  \n4\t第三段/)
-  assert.doesNotMatch(ranges, /首行|<details>/)
-  const blanks = await call("read", { cmd: "rg '^$' comment/*" })
-  assert.equal(blanks, url + "\ncomment/12:2: \ncomment/35:2: ")
-  const literal = await call("read", { cmd: "rg -F '🙂 ; | $(cmd)' comment/*" })
-  assert.equal(literal, url + "\ncomment/35:3: 🙂 ; | $(cmd)")
+test("保留空内容、换行、HTML、表情和字面 Shell 字符，空评论目录仍可用", async t => {
+  const { call, thread } = await connect(t)
+  const text = "<details>\r\n\r\n🙂 ; | $(cmd)  \r第三段"
+  thread({ url, body: null, comments: [commentDoc(12, text), commentDoc(24, "")] })
+  assert.equal(await call("read", { cmd: "cat body comment/12 comment/24" }), url + "\n" + text)
+  assert.equal(await call("read", { cmd: "wc -c < body" }), url + "\n0\n")
   thread({ url, body: "正文", comments: [] })
-  assert.equal(await call("read", { cmd: "cat comment/*" }), url + "\n（无评论）")
-  assert.deepEqual(calls(), Array(5).fill(viewThread))
+  assert.equal(await call("read", { cmd: "ls comment && cat body" }), url + "\n正文")
 })
 
-test("大讨论分页时不拆行，跨页重复目标名，无遗漏和重复", async t => {
+test("分页保留原始换行，超长单行不会拆开代理对或丢失字符", async t => {
   const { call, calls, thread } = await connect(t)
-  const first = "前".repeat(55_000)
-  const last = "后".repeat(50_000)
-  thread({ url, body: first, comments: [
-    { url: url + "#issuecomment-1", body: "" },
-    { url: url + "#issuecomment-2", body: "开始\n" + last + "\n结束" },
-    { url: url + "#issuecomment-3", body: null },
-  ] })
-  const cmd = "cat body comment/*"
-  const one = await call("read", { cmd })
-  const two = await call("read", { cmd, page: 2 })
-  assert.match(one, /page=2/)
-  assert.ok(one.endsWith("1\t" + first + "\ncomment/1 · 共 0 行\n（空）\ncomment/2 · 共 3 行\n1\t开始"))
-  assert.equal(two.split("\n").slice(1).join("\n"), "comment/2 · 共 3 行\n2\t" + last + "\n3\t结束\ncomment/3 · 共 0 行\n（空）")
+  const text = "前".repeat(55_000) + "\r\n" + "后".repeat(50_000) + "\n末尾"
+  thread({ url, body: text, comments: [] })
+  const cmd = "cat body"
+  const first = await call("read", { cmd })
+  const last = await call("read", { cmd, page: 2 })
+  const output = (s: string) => s.slice(s.indexOf("\n") + 1)
+  assert.match(first, /page=2/)
+  assert.ok(first.endsWith("\r\n"))
+  assert.equal(output(first) + output(last), text)
   assert.match(await call("read", { cmd, page: 3 }, true), /共 2 页/)
-  assert.deepEqual(calls(), Array(3).fill(viewThread))
-})
-
-test("批量读取整体验证目标，拒绝缺失或混入其他仓库、Issue 的评论", async t => {
-  const { call, calls, thread, writes } = await connect(t)
-  assert.match(await call("read", { cmd: "cat comment/999" }, true), /不属于/)
-  assert.match(await call("read", { cmd: "cat body comment/999" }, true), /找不到 comment\/999/)
-  for (const foreign of [url.replace("demo", "other"), url.replace("7", "8")]) {
-    thread({ url, body: "正文", comments: [{ url: foreign + "#issuecomment-1", body: "外部评论" }] })
-    assert.match(await call("read", { cmd: "rg .\ncat comment/*" }, true), /不属于/)
-  }
-  assert.equal(calls().length, 4)
-  assert.deepEqual(writes(), [])
-})
-
-test("旧读取参数、任意路径、Shell 语法、危险选项和多行中的坏命令在加载前拒绝", async t => {
-  const { call, calls, writes } = await connect(t)
-  for (const args of [
-    { offset: 1 }, { limit: 2 }, { commentId: 42 }, { pattern: "x" }, { page: 0 },
-    { repo: "../project" }, { issue: 0 }, { cmd: 42 },
-  ]) await call("read", args, true)
-  for (const cmd of [
-    " ", "cat", "cat ./body", "cat /etc/passwd", "cat comment/../body", "cat comment/0", "cat comment/012",
-    "cat comment/9007199254740992", "cat body\nls", "cat body && echo hi", "cat body > outside",
-    "cat body; gh issue view 1", "cat body | xargs cat", "cat $(whoami)", "cat body\0comment/1",
-    "rg --pre sh foo", "rg -f a", "rg --files .", "rg foo /tmp", "rg -m 0 txt", "rg -l txt | xargs cat body",
-    "rg -l . | xargs sh", "rg -l . | xargs cat | xargs cat", "rg '[", "rg -C -1 x", "rg -l x | sed -n '1p'",
-    "sed -i 1d body", "sed -n '1w file' body", "sed -n 'e echo hi' body", "sed -n '2,1p' body",
-    "sed -n '1p;0p' body", "sed -n '1p;2p' /etc/passwd", "cat body\n".repeat(65),
-  ]) await call("read", { cmd }, true)
-  assert.deepEqual(calls(), [])
-  assert.deepEqual(writes(), [])
+  const line = "x".repeat(99_999) + "🙂剩余"
+  thread({ url, body: line, updatedAt: t2, comments: [] })
+  const one = output(await call("read", { cmd }))
+  const two = output(await call("read", { cmd, page: 2 }))
+  assert.ok(two.startsWith("🙂"))
+  assert.equal(one + two, line)
+  assert.deepEqual(fetches(calls()), ["全文", "版本", "版本", "版本", "全文", "版本"])
 })
 
 function patch(...lines: string[]) {
@@ -312,4 +249,127 @@ test("写入回执错误时说明已提交的目标，停止后续写入且不�
   assert.match(output, /已提交 body/)
   assert.match(output, /#issuecomment-5000000001.*无法确认写入结果.*后续目标未写入/)
   assert.equal(writes().length, 2)
+})
+
+test("并发读取同一 Issue 共用一次拉取和版本复查，命令环境相互独立", async t => {
+  const { call, calls } = await connect(t)
+  for (let i = 0; i < 2; i++) {
+    const [one, two] = await Promise.all([
+      call("read", { cmd: "f=body; head -1 $f" }),
+      call("read", { cmd: "echo \"$f\"; tail -1 comment/5000000001" }),
+    ])
+    assert.equal(one, url + "\n# 标题\r\n")
+    assert.equal(two, url + "\n\n结束\n")
+  }
+  assert.deepEqual(fetches(calls()), ["全文", "版本"])
+})
+
+test("正文变化、单条评论修改、新增、删除都刷新。先查版本，再按需获取全文", async t => {
+  const { call, calls, thread } = await connect(t)
+  const read = () => call("read", { cmd: "cat body $COMMENTS" })
+  const entry = commentDoc(7, "旧评论")
+  thread({ url, body: "旧正文\n", comments: [entry] })
+  assert.equal(await read(), url + "\n旧正文\n旧评论")
+  const updated = { url, body: "新正文\n", updatedAt: t2 }
+  thread({ ...updated, comments: [entry] })
+  assert.equal(await read(), url + "\n新正文\n旧评论")
+  const changed = { ...entry, updatedAt: t2, body: "新评论\n" }
+  thread({ ...updated, comments: [changed] })
+  assert.equal(await read(), url + "\n新正文\n新评论\n")
+  const added = commentDoc(12, "最后一条")
+  thread({ ...updated, comments: [changed, added] })
+  assert.ok((await read()).endsWith("新评论\n最后一条"))
+  thread({ ...updated, comments: [added] })
+  assert.equal(await read(), url + "\n新正文\n最后一条")
+  assert.equal(await read(), url + "\n新正文\n最后一条")
+  assert.deepEqual(fetches(calls()), ["全文", "版本", "全文", "版本", "全文", "版本", "全文", "版本", "全文", "版本"])
+})
+
+test("相同时间戳支持 refresh 强制拉取，账号、仓库和 gh 默认目标互不串用", async t => {
+  const { call, calls, thread } = await connect(t)
+  const cmd = "cat body"
+  const base = { url, comments: [] }
+  thread({ ...base, body: "旧" })
+  await call("read", { cmd })
+  thread({ ...base, body: "同秒更新" })
+  assert.equal(await call("read", { cmd, refresh: true }), url + "\n同秒更新")
+  thread({ ...base, viewer: "other", body: "新账号" })
+  assert.equal(await call("read", { cmd, repo: "DEMO/Project" }), url + "\n新账号")
+  const foreign = url.replace("demo", "other")
+  thread({ ...base, url: foreign, body: "另一仓库" })
+  assert.equal(await call("read", { cmd, repo: "other/project" }), foreign + "\n另一仓库")
+  assert.equal(await call("read", { cmd, repo: undefined }), foreign + "\n另一仓库")
+  assert.deepEqual(calls().at(-1)!.slice(4, 8), ["-F", "owner={owner}", "-F", "repo={repo}"])
+  thread({ ...base, body: "默认目标变化" })
+  assert.equal(await call("read", { cmd, repo: undefined }), url + "\n默认目标变化")
+  assert.deepEqual(fetches(calls()), ["全文", "全文", "版本", "全文", "全文", "全文", "版本", "全文"])
+})
+
+test("验证失败时不回退旧内容，拒绝混入其他 Issue、重复评论、错误或缺页", async t => {
+  const { call, calls, thread } = await connect(t)
+  const base = { url, body: "旧内容", comments: [commentDoc(1, "A")] }
+  thread(base)
+  await call("read", {})
+  for (const bad of [
+    { error: "offline" }, { error: "FORBIDDEN" }, { totalCount: 2 },
+    { url: url.replace("demo", "other") },
+    { comments: [{ url: url.replace("7", "8") + "#issuecomment-123", body: "外部内容" }] },
+    { comments: [{ url: url.replace("github.com", "example.org") + "#issuecomment-123", body: "外部内容" }] },
+    { comments: [commentDoc(1, "A"), commentDoc(1, "B")] },
+    { comments: Array.from({ length: 101 }, (_, i) => commentDoc(i + 1, "abc")), pageChanged: true },
+  ]) {
+    thread({ ...base, ...bad })
+    const error = await call("read", {}, true)
+    assert.doesNotMatch(error, /旧内容|外部内容/)
+  }
+  thread({ url, body: "已恢复", updatedAt: t2, comments: [] })
+  assert.match(await call("read", {}), /已恢复/)
+  assert.equal(fetches(calls()).at(-1), "全文")
+})
+
+test("Edit 使用最新原文，预览不清缓存，写入与回执异常都清缓存", async t => {
+  const { call, calls, writes, thread } = await connect(t)
+  const read = () => call("read", { cmd: "cat body $COMMENTS" })
+  const data = { url, comments: [commentDoc(5000000001, "评论\n")] }
+  thread({ ...data, body: "第一次\n" })
+  await read()
+  await call("edit", { patch: patch(body, "+预览"), dryRun: true })
+  assert.doesNotMatch(await read(), /预览/)
+  thread({ ...data, body: "远端新内容\n" })
+  await call("edit", { patch: patch(body, "-远端新内容", "+已改") })
+  assert.equal(await read(), url + "\n已改\n评论\n")
+  await call("edit", { patch: patch(comment, "+模拟回执异常") }, true)
+  assert.equal(await read(), url + "\n已改\n评论\n模拟回执异常\n")
+  assert.deepEqual(fetches(calls()), ["全文", "版本", "全文", "全文"])
+  assert.equal(writes().length, 2)
+})
+
+test("只读内存 Shell 不暴露宿主文件和环境，拒绝写入、外部命令和无限循环", async t => {
+  const { call, writes } = await connect(t)
+  const run = (cmd: string, error = false) => call("read", { cmd }, error)
+  assert.equal(await run("echo \"$HOME|$ISSUE_TEST_HOST_ONLY|$GH_CONFIG_DIR\""), url + "\n/||\n")
+  assert.equal(await run("name=one; echo $name"), url + "\none\n")
+  assert.equal(await run("echo \"$name\""), url + "\n\n")
+  for (const cmd of ["cat /etc/passwd", "cat /proc/self/environ", "cat ../calls.jsonl"]) {
+    assert.match(await run(cmd, true), /No such file/)
+  }
+  for (const cmd of ["echo 坏 > body", "echo B >> comment/5000000001", "sed -i '1d' body", "echo hi > /tmp/test"]) {
+    assert.match(await run(cmd, true), /只读.*github-issue-edit/)
+  }
+  for (const cmd of ["gh --version", "rm body", "curl --version", "node --version", "python --version"]) {
+    assert.match(await run(cmd, true), /退出码 127/)
+  }
+  assert.match(await run("while :; do :; done", true), /commands|limit|超时/)
+  assert.match(await run("head -1 body"), /# 标题/)
+  assert.deepEqual(writes(), [])
+})
+
+test("非法读取参数在访问 gh 前拒绝", async t => {
+  const { call, calls } = await connect(t)
+  for (const args of [
+    { offset: 1 }, { limit: 2 }, { commentId: 42 }, { page: 0 }, { repo: "../project" },
+    { issue: 0 }, { cmd: 42 }, { cmd: "  " }, { cmd: "cat body\0bad" },
+    { cmd: "x".repeat(32_769) }, { refresh: "true" },
+  ]) await call("read", args, true)
+  assert.deepEqual(calls(), [])
 })

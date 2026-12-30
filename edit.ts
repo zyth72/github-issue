@@ -2,6 +2,7 @@ import { createPatch, OMIT_HEADERS } from "diff"
 import { z } from "zod"
 import { issueFields, loadTarget, writeTarget } from "./github.ts"
 import { applyUpdate, parsePatch } from "./patch.ts"
+import { invalidateIssue } from "./thread.ts"
 
 export const editInput = z.strictObject({
   ...issueFields,
@@ -35,7 +36,7 @@ export async function edit(input: z.infer<typeof editInput>, signal: AbortSignal
 
   const results: string[] = []
   const committed: string[] = []
-  for (const [name, { url, path, body, updated }] of documents) {
+  for (const [name, { url, repo, path, body, updated }] of documents) {
     if (updated === body) {
       results.push(url + " · 内容无变化，未提交。")
       continue
@@ -50,7 +51,9 @@ export async function edit(input: z.infer<typeof editInput>, signal: AbortSignal
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error)
         const previous = committed.length ? "已提交 " + committed.join("、") + "。\n" : ""
-        throw new Error(previous + url + " · 无法确认写入结果，后续目标未写入。请先用 read 核实再决定是否重试。\n" + detail)
+        throw new Error(previous + url + " · 无法确认写入结果，后续目标未写入。请先用 github-issue-read 核实再决定是否重试。\n" + detail)
+      } finally {
+        invalidateIssue(repo, input.issue)
       }
     }
     results.push(url + (input.dryRun ? " · 预览，未提交\n" : " · 已提交\n") + diff(body, updated))

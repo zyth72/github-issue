@@ -1,46 +1,44 @@
 # GitHub Issue MCP
 
-Codex、Agy 和 OMP 通过本地 stdio 启动 `server.ts`。工具直接执行 `gh` 和 `rg`，沿用当前用户的 GitHub 登录。跨 Issue 检索、列表、创建和追加评论继续用 `gh`。
+让模型一次搜索、读取一个 GitHub Issue 的正文和多条评论，再用局部补丁修改原文。服务通过本地 stdio 启动，沿用 `gh` 的登录。它只提供两个工具，跨 Issue 检索、列举、创建、修改标题或标签、追加新评论仍可用 `gh`。
 
-## 用 `github-issue-read` 一次搜索和读取
+## 用 `github-issue-read` 搜索和读取
 
-传入正整数 `issue`，建议明确指定 `repo`。省略 `repo` 时沿用 `gh` 的 `GH_REPO` 或工作目录。省略 `cmd` 时读取完整正文。
+传入正整数 `issue`，建议明确指定 `repo`。省略 `repo` 时沿用 `gh` 的 `GH_REPO` 或工作目录。省略 `cmd` 时执行 `nl -ba body`，按行显示正文。
 
-把同一 Issue 的操作写进一个 `cmd`，用换行或引号外的分号隔开。这个例子先在正文和所有评论中找「需求变更」，再读正文的两个区间和两条指定评论。
+每次调用创建一个只读的内存 Shell。根目录里有正文 `body` 和评论目录 `comment/`。`comment/456` 中的数字取自 GitHub 链接的 `#issuecomment-456`。文件名也可以直接用作编辑目标。
+
+例如，先在整个讨论里搜索「需求变更」，再读两段正文，最后输出命中「已确认」的评论。三个操作只需一次调用。
 
 ```json
 {
   "repo": "demo/project",
   "issue": 123,
-  "cmd": "rg -n -C 5 '需求变更'\nsed -n '10,30p;80,120p' body\ncat comment/123 comment/456"
+  "cmd": "rg -n -C 3 '需求变更'\nsed -n '10,30p;80,120p' body\nrg -l '已确认' comment/ | xargs cat"
 }
-```
-
-还不知道评论 ID 时，可以一次拿到包含关键词的评论全文。同一条评论命中多行也只返回一次。
-
-```json
-{"repo":"demo/project","issue":123,"cmd":"rg -l '待办|已确认' comment/* | xargs cat"}
 ```
 
 | 需要的内容 | `cmd` |
 | --- | --- |
-| 正文和全部评论 | `cat body comment/*` |
-| 列出正文和每条评论的目标名（含空评论） | `rg --files` |
-| 指定评论的原文 | `cat comment/456` |
-| 多条评论各自的前 5 行和最后一行 | `sed -n '1,5p;$p' comment/123 comment/456` |
-| 正文中含字面量 `a+b` 的行，忽略大小写 | `rg -iF 'a+b' body` |
-| 包含「状态」的评论 ID | `rg -l '状态' comment/*` |
-| 包含「状态」的每条评论的前 10 行 | `rg -l '状态' comment/* \| xargs sed -n '1,10p'` |
+| 列出文件名，包括空评论 | `rg --files` |
+| 读取一条或多条评论的原文 | `cat comment/123 comment/456` |
+| 在正文中搜索字面量，忽略大小写 | `rg -niF 'a+b' body` |
+| 搜索所有评论，显示命中行及前后各三行 | `rg -n -C 3 '待办\|已确认' comment/` |
+| 读取正文的多个区间，保留原行号 | `nl -ba body \| sed -n '1,5p;15,20p'` |
+| 按讨论顺序列出正文和所有评论，显示文件名和行号 | `awk '{print FILENAME, FNR, $0}' body $COMMENTS` |
+| 依次取每条评论的前五行 | `for f in $COMMENTS; do echo "== $f"; head -5 "$f"; echo; done` |
 
-**目标和行号**　`body` 是正文，`comment/456` 中的数字取自评论链接 `#issuecomment-456`，`comment/*` 按讨论顺序展开。每个目标从第 1 行开始编号。`cat` 和 `sed` 输出原始 Markdown，保留空行和 HTML 标签。复制到补丁时去掉行号和分隔制表符。`rg` 的命中行形如 `body:12:`，上下文形如 `comment/456-3-`，不会跨评论取上下文。
+`$COMMENTS` 展开为按 GitHub 返回顺序排列的评论路径，路径只包含固定前缀和数字。Shell 通配符 `comment/*` 按文件名排序。空讨论仍有 `comment/` 目录。
 
-**只读命令范围**
+**输出**　首行是 Issue 链接，其后是命令输出。`cat` 保留原始 Markdown，包括 HTML 标签、空行和末尾换行。相邻文件没有自动分隔符，想区分来源时可用上表的 `awk` 命令。复制到补丁时去掉文件名和行号。`rg` 无匹配会给出提示。命令出错时可查看退出码和错误信息。
 
-- `cat` 和 `sed -n` 都可指定多个目标。`sed` 支持 `5p`、`10,30p`、`20,$p` 和 `$p`。区间包含两端，重叠行按原文顺序只显示一次。
-- `rg` 默认在正文和全部评论中搜索单行正则。可指定目标，支持 `-n`、`-i`、`-F`、多个 `-e`、`-A`、`-B`、`-C`、`-m`（每个目标最多命中几行）和 `-l`（仅列目标名）。含空格、管道符或分号的搜索词建议用单引号包裹。以减号开头的搜索词可写成 `rg -F -- '- [ ]'`。
-- 允许的管道只有 `rg -l … | xargs cat` 和 `rg -l … | xargs sed -n '…'`。服务直接调用 `gh` 和 `rg`，在内存中处理选行和管道。不会执行 Shell、`sed` 脚本或 `xargs` 进程，也不接受本机文件路径作为目标。
+**缓存**　第一次读取用 [`gh api graphql`](https://cli.github.com/manual/gh_api) 分页拉取正文和全部评论。再次读取时只查询当前账号、Issue 和每条评论的标识与时间戳，不请求 Markdown 内容。版本相同就复用内存中的文件，正文变化、评论增删或编辑、账号变化都会重新加载。检查失败会报错。正文和评论按每页 100 条评论查询。一次调用内的命令共用同一份内容。同时读取同一个 Issue 会共享正在进行的拉取或复查，各自运行独立的 Shell。
 
-**读取次数和分页**　一次调用最多接受 64 条命令，`cmd` 最长 32,768 个 UTF-16 代码单元。单个明确目标只加载该目标。多目标查询调用一次 `gh` 获取讨论，所有命令共用这份数据，`gh` 内部可能分页请求 GitHub。输出约每 100,000 个 UTF-16 代码单元按完整行分页。出现续读提示时，保持原参数并传入提示中的 `page`。每次调用都会重新获取数据，讨论变化时分页位置也可能变化。
+缓存只在同一个 MCP 服务进程中生效，最多保留最近使用的 32 个讨论，按内容和版本信息的 UTF-8 字节数合计最多 32 MiB。进程退出后清空。远端在同一秒内连续修改可能无法通过时间戳区分，这时可传入 `"refresh": true` 强制拉取。Edit 写入后会清除对应缓存，即使未收到有效回执也会清除。
+
+**命令范围**　[just-bash](https://github.com/vercel-labs/just-bash) 在独立的 Node.js 工作线程中解释命令。支持管道、循环、变量和常用的文本命令，如 `rg`、`sed`、`awk`、`grep`、`head`、`tail`、`wc`、`sort`、`uniq` 和 `xargs`。选项和本机工具可能有差异。没有本机目录挂载，不传入宿主环境变量，不提供网络命令、Python 或 JavaScript 执行器。写入文件和 `sed -i` 会报错。每次调用后清空 Shell 变量。
+
+**限制和分页**　`cmd` 最长 32,768 个 UTF-16 代码单元。Shell 执行限时 8 秒，输出上限 16 MiB，过大时请用搜索或选行缩小范围。结果每 100,000 个 UTF-16 代码单元优先按完整行分页，超长单行会拆分。出现续读提示时，保持原参数并传入提示中的 `page`。每次翻页都会检查版本并重新执行命令，讨论变化时分页位置也可能变化。
 
 ## 用 `github-issue-edit` 一次修改多处
 
@@ -83,19 +81,18 @@ Codex、Agy 和 OMP 通过本地 stdio 启动 `server.ts`。工具直接执行 `
 
 提交时，每个有变化的目标只向 GitHub 写入一次完整的 `body` 字段，核对回执后合并返回 diff。多个目标分别写入，无法保证同时成功。若中途失败，工具会列出已经确认的目标并停止。请先用 `github-issue-read` 核实，避免重复追加。并发修改同一目标仍可能相互覆盖。
 
-## 升级到 3.0
+## 升级到 4.0
 
-重新连接 MCP 服务以刷新工具列表和参数。现在只提供 `github-issue-read` 和 `github-issue-edit`。
+更新依赖后重新连接 MCP 服务，刷新工具说明和参数。`github-issue-edit` 的补丁格式保持不变。`github-issue-read` 继续使用 `repo`、`issue`、`cmd`、`page`，新增可选的 `refresh`。
 
-- 旧的 `github-issue-rg` 已合并进 `github-issue-read`。把搜索改写为 `cmd` 中的 `rg` 命令。
-- 旧的读取参数 `commentId`、`offset`、`limit` 已移除。例如从评论 456 的第 10 行读 5 行，使用 `sed -n '10,14p' comment/456`。
-- 编辑接口与 2.0 一致。从 1.x 升级时请将 `oldText`、`newText` 或 `edits` 改写成 `patch`。
+- 原先由 Read 自动添加的标题和行号改由命令控制。用 `nl -ba` 或 `rg -n` 查看行号。要对多个文件分别选行，可用 `for` 循环。
+- 旧的独立搜索工具、`commentId`、`offset`、`limit` 参数已移除。例如从评论 456 的第 10 行读 5 行，使用 `sed -n '10,14p' comment/456`。
 
 补丁处理移植自 [OpenAI Codex 0.180.0 的 apply-patch](https://github.com/openai/codex/tree/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/apply-patch/src)，无需安装 Codex。相关 [许可](third_party/codex/LICENSE) 和 [修改说明](third_party/codex/NOTICE) 随代码提供。
 
 ## 本机维护
 
-使用 Node.js 26 及以上版本，在此目录运行 `npm ci --ignore-scripts` 可恢复依赖。`npm run check` 检查类型。`npm test` 使用临时目录、模拟的 `gh` 和本机 `rg`，不会访问 GitHub。
+使用 Node.js 26 及以上版本，安装支持 `gh api graphql --paginate --slurp` 的 GitHub CLI 并登录。在此目录运行 `npm ci --ignore-scripts` 恢复依赖。用 `node server.ts` 启动 stdio 服务。`npm run check` 检查类型，`npm test` 使用临时目录和模拟的 `gh`，无需本机 `rg`，不会访问 GitHub。
 
 下列用户配置中都已登记 `github-issue`。更换 Node.js 版本并移除原来的可执行文件后，需要同步更新三处的 `command` 和 `env.PATH`。
 

@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { run } from "./command.ts"
+import { gh } from "./command.ts"
 
 const repoName = /^[a-zA-Z0-9_-]+\/(?!\.{1,2}$)[a-zA-Z0-9_.-]+$/
 
@@ -8,16 +8,14 @@ export const issueFields = {
   issue: z.int().positive().describe("单个 Issue 编号"),
 }
 
-type Target = z.infer<z.ZodObject<typeof issueFields>> & { commentId?: number }
-type Document = { body: string; commentId?: number }
-type Thread = { url: string; documents: Document[] }
+export type Issue = z.infer<z.ZodObject<typeof issueFields>>
+type Target = Issue & { commentId?: number }
 
 const markdown = z.string().nullable().transform(text => text ?? "")
 const view = z.object({ url: z.string(), body: markdown })
-const thread = view.extend({ comments: z.array(view) })
 const apiResult = z.object({ html_url: z.string(), body: markdown })
 
-function parseUrl(url: string, target: Target) {
+export function parseUrl(url: string, target: Issue) {
   const { pathname, hash } = new URL(url)
   const match = /^\/([^/]+\/[^/]+)\/issues\/(\d+)$/.exec(pathname)
   if (!match || !repoName.test(match[1]) || Number(match[2]) !== target.issue ||
@@ -36,40 +34,28 @@ function endpoint(repo: string, target: Target) {
   return "repos/" + repo + "/issues/" + resource
 }
 
-async function issueView(target: Target, fields: string, signal: AbortSignal) {
-  const args = ["issue", "view", String(target.issue), "--json", fields]
+async function issueView(target: Target, signal: AbortSignal) {
+  const args = ["issue", "view", String(target.issue), "--json", "url,body"]
   if (target.repo) args.push("--repo", target.repo)
-  return JSON.parse(await run("gh", args, signal))
-}
-
-export async function loadThread(target: Target, signal: AbortSignal): Promise<Thread> {
-  const data = thread.parse(await issueView(target, "url,body,comments", signal))
-  const { repo, id } = parseUrl(data.url, target)
-  if (id !== undefined) throw new Error("返回的 Issue 链接包含意外的评论 ID。")
-  const comments = data.comments.map(({ url, body }) => {
-    const { id } = parseUrl(url, { ...target, repo })
-    if (!id) throw new Error("缺少评论 ID。")
-    return { body, commentId: id }
-  })
-  return { url: data.url, documents: [{ body: data.body }, ...comments] }
+  return view.parse(JSON.parse(await gh(args, signal)))
 }
 
 export async function loadTarget(target: Target, signal: AbortSignal) {
   let item
   if (target.commentId) {
     const path = endpoint(target.repo ?? "{owner}/{repo}", target)
-    const data = apiResult.parse(JSON.parse(await run("gh", ["api", path], signal)))
+    const data = apiResult.parse(JSON.parse(await gh(["api", path], signal)))
     item = { url: data.html_url, body: data.body }
   } else {
-    item = view.parse(await issueView(target, "url,body", signal))
+    item = await issueView(target, signal)
   }
   const { repo, id } = parseUrl(item.url, target)
   if (id !== target.commentId) throw new Error("返回的评论 ID 与目标不符。")
-  return { ...item, path: endpoint(repo, target) }
+  return { ...item, repo, path: endpoint(repo, target) }
 }
 
 export async function writeTarget(path: string, body: string, signal: AbortSignal) {
   const args = ["api", "--method", "PATCH", path, "--input", "-"]
-  const response = await run("gh", args, signal, JSON.stringify({ body }))
+  const response = await gh(args, signal, JSON.stringify({ body }))
   return apiResult.parse(JSON.parse(response))
 }
