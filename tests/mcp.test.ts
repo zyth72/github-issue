@@ -58,6 +58,7 @@ test("stdio 只提供 read 和 edit，声明只读 Shell 和优先编辑", async
   assert.equal(read.annotations?.readOnlyHint, true)
   assert.match(read.description!, /只读虚拟 Shell/)
   assert.match(read.description!, /rg -l .*xargs cat/)
+  assert.match(read.description!, /tree.*jq.*yq.*command -v/)
   assert.match(client.getInstructions()!, /优先用 github-issue-read/)
   assert.doesNotMatch(client.getInstructions()!, /github-issue-rg/)
   const edit = tools.find(tool => tool.name === "github-issue-edit")!
@@ -103,6 +104,38 @@ test("一次调用组合 rg、sed、awk、多级管道、循环和变量，各�
   assert.doesNotMatch(result, /第一行|特殊/)
   assert.deepEqual(fetches(calls()), ["全文"])
   assert.deepEqual(writes(), [])
+})
+
+test("在一次只读调用中解析正文和评论里的 JSON、YAML、CSV、HTML 并执行内存 SQL", async t => {
+  const { call, thread, writes } = await connect(t)
+  thread({ url, body: '{"title":"测试"}', comments: [
+    commentDoc(12, "status: done\n"),
+    commentDoc(34, "name,count\nabc,2\ndef,3\n"),
+    commentDoc(56, "<p>完成</p>"),
+  ] })
+  const cmd = [
+    "jq -r '.title' body",
+    "yq '.status' comment/12",
+    "xan select name comment/34",
+    "html-to-markdown comment/56",
+    "sqlite3 :memory: 'select 6 * 7;'",
+  ].join("\n")
+  assert.equal(await call("read", { cmd }), url + "\n测试\ndone\nname\nabc\ndef\n完成\n42\n")
+  assert.deepEqual(writes(), [])
+})
+
+test("目录查询、文本转换、校验和压缩管道可在只读文件系统中使用", async t => {
+  const { call, thread } = await connect(t)
+  thread({ url, body: "abc", comments: [commentDoc(12, "one A\n"), commentDoc(34, "one B\n")] })
+  const cmd = [
+    "readlink -f body",
+    "join comment/12 comment/34",
+    "expr 2 + 3",
+    "echo abc | rev | base64 | base64 -d",
+    "sha256sum body | cut -c 1-8",
+    "tar -cf - body | gzip -c | zcat | tar -tf -",
+  ].join("\n")
+  assert.equal(await call("read", { cmd }), url + "\n/body\none A B\n5\ncba\nba7816bf\nbody\n")
 })
 
 test("rg 正则、字面量、上下文、空结果和出错，中文字符不损坏", async t => {
@@ -383,10 +416,24 @@ test("Edit 使用最新原文，预览不清缓存，写入与回执异常都清
   assert.equal(writes().length, 2)
 })
 
+test("混合读写命令不能写文件，即使 Shell 忽略失败也要报告写入尝试", async t => {
+  const { call, thread, writes } = await connect(t)
+  thread({ url, body: "status: open\n", comments: [] })
+  for (const cmd of [
+    "yq -i '.status = \"closed\"' body", "sort -o body body", "gzip body",
+    "tar -cf archive.tar body", "sqlite3 db 'create table t(id);'",
+  ]) {
+    assert.match(await call("read", { cmd: cmd + " || true" }, true), /只读.*github-issue-edit/)
+  }
+  assert.equal(await call("read", { cmd: "cat body" }), url + "\nstatus: open\n")
+  assert.deepEqual(writes(), [])
+})
+
 test("只读内存 Shell 不暴露宿主文件和环境，拒绝写入、外部命令和无限循环", async t => {
   const { call, writes } = await connect(t)
   const run = (cmd: string, error = false) => call("read", { cmd }, error)
   assert.equal(await run("echo \"$HOME|$ISSUE_TEST_HOST_ONLY|$GH_CONFIG_DIR\""), url + "\n/||\n")
+  assert.doesNotMatch(await run("env; printenv"), /ISSUE_TEST_HOST_ONLY|not-in-shell|GH_CONFIG_DIR/)
   assert.equal(await run("name=one; echo $name"), url + "\none\n")
   assert.equal(await run("echo \"$name\""), url + "\n\n")
   for (const cmd of ["cat /etc/passwd", "cat /proc/self/environ", "cat ../calls.jsonl"]) {
@@ -395,7 +442,12 @@ test("只读内存 Shell 不暴露宿主文件和环境，拒绝写入、外部�
   for (const cmd of ["echo 坏 > body", "echo B >> comment/5000000001", "sed -i '1d' body", "echo hi > /tmp/test"]) {
     assert.match(await run(cmd, true), /只读.*github-issue-edit/)
   }
-  for (const cmd of ["gh --version", "rm body", "curl --version", "node --version", "python --version"]) {
+  const disabled = "mkdir mktemp rmdir touch rm cp mv ln chmod split tee yes sleep bash sh curl node js-exec python python3 gh"
+  assert.equal(await run("for c in " + disabled + "; do if command -v \"$c\"; then exit 1; fi; done; echo ok"), url + "\nok\n")
+  for (const cmd of [
+    "gh --version", "rm body", "curl --version", "node --version", "python --version",
+    "env sh -c 'echo no'", "timeout 1 bash -c 'echo no'",
+  ]) {
     assert.match(await run(cmd, true), /退出码 127/)
   }
   assert.match(await run("while :; do :; done", true), /commands|limit|超时/)

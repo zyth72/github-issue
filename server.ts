@@ -18,7 +18,7 @@ serveStdio(() => {
 
   server.registerTool("github-issue-read", {
     description: "搜索或读取单个 GitHub Issue 时优先使用本工具。只读虚拟 Shell 中的 body 是正文，comment/<ID> 是已有评论。把多段、多条查询写进一次 cmd，支持管道、循环和多行命令。每次自动检查更新。\n" +
-      "rg -n -C 3 '关键词' 搜整个讨论，rg --files 列目标，sed -n '1,10p;30,50p' body 读多段，cat comment/123 comment/456 读原文，rg -l '关键词' comment/ | xargs cat 读命中评论。按讨论顺序带文件名和行号读全部可用 awk '{print FILENAME, FNR, $0}' body $COMMENTS。无法访问本机或网络，修改请用 github-issue-edit。",
+      "rg -n -C 3 '关键词' 搜整个讨论，rg --files 或 tree 列目标，ls comment 列评论 ID，sed -n '1,10p;30,50p' body 读多段，cat comment/123 comment/456 读原文，rg -l '关键词' comment/ | xargs cat 读命中评论。按讨论顺序带文件名和行号读全部可用 awk '{print FILENAME, FNR, $0}' body $COMMENTS。支持 jq、yq、xan、sqlite3 :memory: 和 html-to-markdown，可用 command -v 检查命令。无法访问本机或网络，修改请用 github-issue-edit。",
     inputSchema: readInput,
     annotations: { readOnlyHint: true },
   }, async (args, ctx) => result(await read(args, ctx.mcpReq.signal)))
