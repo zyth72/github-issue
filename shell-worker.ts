@@ -37,14 +37,12 @@ const bash = new Bash({
   // Opt in by name so upgrades cannot expose new commands. The filesystem
   // rejects write modes of otherwise useful commands (e.g. yq -i, sort -o).
   commands: [
-    "ls", "pwd", "find", "tree", "stat", "du", "file", "readlink", "basename", "dirname",
-    "rg", "grep", "egrep", "fgrep", "cat", "head", "tail", "nl", "wc", "od", "strings",
-    "sed", "awk", "cut", "tr", "paste", "join", "rev", "tac", "fold", "column", "expand", "unexpand",
+    "ls", "pwd", "find", "tree", "stat", "basename", "dirname",
+    "rg", "grep", "egrep", "fgrep", "cat", "head", "tail", "nl", "wc",
+    "sed", "awk", "cut", "tr", "paste", "join", "rev", "tac", "fold", "column",
     "sort", "uniq", "comm", "diff", "xargs",
-    "jq", "yq", "xan", "sqlite3", "html-to-markdown",
-    "base64", "md5sum", "sha1sum", "sha256sum", "gzip", "gunzip", "zcat", "tar",
-    "env", "printenv", "hostname", "whoami", "which", "history", "time", "timeout",
-    "printf", "echo", "seq", "date", "expr", "true", "false", "help",
+    "jq", "yq", "xan", "html-to-markdown", "base64",
+    "printf", "echo", "seq", "expr", "true", "false", "help",
   ],
   executionLimitProfile: "hardened",
   executionLimits: { maxExecutionTimeMs: 8_000, maxOutputSize: 16 * 1024 * 1024 },

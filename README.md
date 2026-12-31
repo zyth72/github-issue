@@ -42,9 +42,9 @@
 
 远端在同一秒内连续修改可能无法通过时间戳区分，这时可传入 `"refresh": true` 强制拉取。Edit 写入后会清除对应缓存，即使未收到有效回执也会清除。
 
-**命令范围**　[just-bash](https://github.com/vercel-labs/just-bash) 在独立的 Node.js 工作线程中解释命令。支持管道、循环、变量和 [白名单中的命令](shell-worker.ts)，包括文本检索、文件信息、编码与校验、压缩流以及 `jq`、`yq`、`xan` 和 `sqlite3`。用 `command -v jq` 检查命令是否可用。虚拟目录里没有实际的可执行文件，`which` 可能查不到。选项和本机工具可能有差异。
+**命令范围**　[just-bash](https://github.com/vercel-labs/just-bash) 在独立的 Node.js 工作线程中解释命令。支持管道、循环、变量和 [白名单中的命令](shell-worker.ts)，包括文本检索与处理、`base64` 以及 `jq`、`yq`、`xan` 和 `html-to-markdown`。用 `command -v jq` 检查命令是否可用。选项和本机工具可能有差异。
 
-只读限制也适用于有写入选项的命令。使用 `gzip -c body | base64` 输出压缩数据，使用 `sqlite3 :memory: 'select 6 * 7'` 在内存中计算。写文件、`sed -i`、`yq -i`、`sort -o` 和保存数据库都会报错。Shell 没有挂载本机目录，不传入宿主环境变量，不提供网络命令、`bash`、`sh`、Python 或 JavaScript 执行器。每次调用后清空 Shell 变量。
+只读限制也适用于有写入选项的命令，写文件、`sed -i`、`yq -i` 和 `sort -o` 都会报错。Shell 没有挂载本机目录，不传入宿主环境变量，不提供网络命令、`bash`、`sh`、Python 或 JavaScript 执行器。每次调用后清空 Shell 变量。
 
 **限制和分页**　`cmd` 最长 32,768 个 UTF-16 代码单元。Shell 执行限时 8 秒，输出上限 16 MiB，过大时请用搜索或选行缩小范围。结果每 100,000 个 UTF-16 代码单元优先按完整行分页，超长单行会拆分。出现续读提示时，保持原参数并传入提示中的 `page`。每次翻页都会检查版本并重新执行命令，讨论变化时分页位置也可能变化。
 
